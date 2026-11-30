@@ -339,14 +339,6 @@ export class DriverAvailabilityService {
           vehicle: effectiveVehicle,
         });
       }
-    } else if (isVehLuxury) {
-      return wrap({
-        isAvailable: false,
-        reasonCode: 'CATEGORY_MISMATCH',
-        reasonMessage: 'Luxury vehicle is reserved for Elite bookings and cannot be assigned to normal 4/6-Seater rides.',
-        driver,
-        vehicle: effectiveVehicle,
-      });
     }
 
     // 3. Unavailability Schedule Guard (Immediate & Scheduled)
@@ -709,8 +701,34 @@ export class DriverAvailabilityService {
     scheduledAt?: Date | null;
     tx?: Prisma.TransactionClient;
   }): Promise<{
-    fourSeater: { available: boolean; count: number; nearestDistanceKm: number | null };
-    sixSeater: { available: boolean; count: number; nearestDistanceKm: number | null };
+    fourSeater: {
+      available: boolean;
+      count: number;
+      nearestDistanceKm: number | null;
+      vehicles?: Array<{
+        id: string;
+        brand: string;
+        model: string;
+        vehicleNumber: string;
+        category: string;
+        seatCapacity: number;
+        distanceKm: number | null;
+      }>;
+    };
+    sixSeater: {
+      available: boolean;
+      count: number;
+      nearestDistanceKm: number | null;
+      vehicles?: Array<{
+        id: string;
+        brand: string;
+        model: string;
+        vehicleNumber: string;
+        category: string;
+        seatCapacity: number;
+        distanceKm: number | null;
+      }>;
+    };
     isScheduled: boolean;
   }> {
     const { pickupLat, pickupLng, dropLat, dropLng, tripType, customTripType, isScheduled, scheduledAt, tx } = params;
@@ -770,6 +788,24 @@ export class DriverAvailabilityService {
     let sixSeaterCount = 0;
     let fourSeaterNearestDist: number | null = null;
     let sixSeaterNearestDist: number | null = null;
+    const fourSeaterVehicles: Array<{
+      id: string;
+      brand: string;
+      model: string;
+      vehicleNumber: string;
+      category: string;
+      seatCapacity: number;
+      distanceKm: number | null;
+    }> = [];
+    const sixSeaterVehicles: Array<{
+      id: string;
+      brand: string;
+      model: string;
+      vehicleNumber: string;
+      category: string;
+      seatCapacity: number;
+      distanceKm: number | null;
+    }> = [];
     const now = new Date();
 
     for (const d of allApprovedDrivers) {
@@ -781,6 +817,17 @@ export class DriverAvailabilityService {
         if (dist !== null && (sixSeaterNearestDist === null || dist < sixSeaterNearestDist)) {
           sixSeaterNearestDist = dist;
         }
+        if (res6.vehicle) {
+          sixSeaterVehicles.push({
+            id: res6.vehicle.id,
+            brand: res6.vehicle.brand,
+            model: res6.vehicle.model,
+            vehicleNumber: res6.vehicle.vehicleNumber,
+            category: res6.vehicle.category,
+            seatCapacity: res6.vehicle.seatCapacity,
+            distanceKm: dist,
+          });
+        }
       }
 
       // 2. Evaluate 4-seater eligibility (strictly 4-seater vehicles only)
@@ -790,6 +837,17 @@ export class DriverAvailabilityService {
         const dist = res4.pickupDistanceKm ?? null;
         if (dist !== null && (fourSeaterNearestDist === null || dist < fourSeaterNearestDist)) {
           fourSeaterNearestDist = dist;
+        }
+        if (res4.vehicle) {
+          fourSeaterVehicles.push({
+            id: res4.vehicle.id,
+            brand: res4.vehicle.brand,
+            model: res4.vehicle.model,
+            vehicleNumber: res4.vehicle.vehicleNumber,
+            category: res4.vehicle.category,
+            seatCapacity: res4.vehicle.seatCapacity,
+            distanceKm: dist,
+          });
         }
       }
     }
@@ -848,16 +906,21 @@ export class DriverAvailabilityService {
       netSixCount = Math.max(0, sixSeaterCount - openSixDemand);
     }
 
+    const sortByDist = <T extends { distanceKm: number | null }>(list: T[]) =>
+      [...list].sort((a, b) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
+
     return {
       fourSeater: {
         available: netFourCount > 0,
         count: netFourCount,
         nearestDistanceKm: netFourCount > 0 ? fourSeaterNearestDist : null,
+        vehicles: netFourCount > 0 ? sortByDist(fourSeaterVehicles).slice(0, netFourCount) : [],
       },
       sixSeater: {
         available: netSixCount > 0,
         count: netSixCount,
         nearestDistanceKm: netSixCount > 0 ? sixSeaterNearestDist : null,
+        vehicles: netSixCount > 0 ? sortByDist(sixSeaterVehicles).slice(0, netSixCount) : [],
       },
       isScheduled: isSched,
     };

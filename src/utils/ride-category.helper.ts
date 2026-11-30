@@ -32,6 +32,5 @@ export function isVehicleLuxury(
 ): boolean {
   if (!vehicle) return false;
   const cat = String(vehicle.category ?? '').trim().toUpperCase();
-  const type = String(vehicle.vehicleType ?? '').trim().toUpperCase();
-  return cat === 'LUXURY' || cat === 'ELITE' || type === 'LUXURY' || type === 'ELITE';
+  return cat === 'LUXURY';
 }
