@@ -143,17 +143,10 @@ app.post('/api/upload', async (req, reply) => {
     }
 
     // 4. Generate collision-resistant secure filename
-    // 4. Generate collision-resistant secure filename
     const uniqueName = `doc_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${detected.ext}`;
-    const destinationPath = path.join(uploadsDir, uniqueName);
+    let fileUrl = '';
 
-    fs.writeFileSync(destinationPath, buffer);
-
-    const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-    const host = req.headers.host || 'localhost:3000';
-    let fileUrl = `${protocol}://${host}/uploads/${uniqueName}`;
-
-    // 5. Permanent Cloudinary storage upload if configured
+    // 5. Permanent Cloudinary storage upload
     if (isCloudinaryConfigured()) {
       try {
         const publicId = uniqueName.replace(/\.[^/.]+$/, '');
@@ -162,12 +155,31 @@ app.post('/api/upload', async (req, reply) => {
           publicId,
           resourceType: detected.mime === 'application/pdf' ? 'raw' : 'image',
         });
-        if (cloudResult && cloudResult.url) {
-          fileUrl = cloudResult.url;
+        if (!cloudResult || !cloudResult.url) {
+          return reply.status(502).send({
+            success: false,
+            message: 'Cloudinary upload failed: empty URL returned',
+          });
         }
-      } catch (cloudErr) {
-        console.error('[Upload] Cloudinary upload error, using local fallback:', cloudErr);
+        fileUrl = cloudResult.url;
+      } catch (cloudErr: any) {
+        console.error('[Upload] Cloudinary upload error:', cloudErr);
+        return reply.status(502).send({
+          success: false,
+          message: `Cloudinary upload failed: ${cloudErr?.message || 'Unknown error'}`,
+        });
       }
+    } else if (process.env.NODE_ENV === 'production') {
+      return reply.status(500).send({
+        success: false,
+        message: 'Cloudinary is not configured in production environment',
+      });
+    } else {
+      const destinationPath = path.join(uploadsDir, uniqueName);
+      fs.writeFileSync(destinationPath, buffer);
+      const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+      const host = req.headers.host || 'localhost:3000';
+      fileUrl = `${protocol}://${host}/uploads/${uniqueName}`;
     }
 
     return reply.send({

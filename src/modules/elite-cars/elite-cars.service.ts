@@ -10,6 +10,19 @@ import {
 const ACTIVE_RIDE_STATUSES = ['ACCEPTED', 'EN_ROUTE', 'ARRIVED', 'ONGOING'] as const;
 const DEFAULT_COVER_IMAGE = 'https://res.cloudinary.com/d6iydkb3/image/upload/v1795169253/golden_cabs/vehicles/veh_elite_ferrari_cover.jpg';
 
+function isTemporaryOrInvalidImageRef(val: unknown): boolean {
+  if (typeof val !== 'string') return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower === 'memory' ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('file:') ||
+    lower.startsWith('data:')
+  );
+}
+
 function getDefaultVehicleImage(brand?: string, model?: string, category?: string): string {
   const b = (brand || '').toLowerCase();
   const m = (model || '').toLowerCase();
@@ -296,10 +309,15 @@ export class EliteCarsService {
     const requestedPlate = String(data.vehicleNumber || '').trim().toUpperCase();
     const vehicleNumber = requestedPlate || (await generateUniqueElitePlate());
 
-    const coverUrl = String(data.image || '').trim() || DEFAULT_COVER_IMAGE;
-    const rawGallery: string[] = Array.isArray(data.gallery) && data.gallery.length > 0
-      ? data.gallery.map((g: unknown) => String(g || '').trim()).filter(Boolean)
-      : [coverUrl];
+    const coverUrl = isTemporaryOrInvalidImageRef(data.image)
+      ? DEFAULT_COVER_IMAGE
+      : String(data.image).trim();
+    const cleanedGallery: string[] = Array.isArray(data.gallery)
+      ? data.gallery
+          .filter((g: unknown) => !isTemporaryOrInvalidImageRef(g))
+          .map((g: unknown) => String(g).trim())
+      : [];
+    const rawGallery: string[] = cleanedGallery.length > 0 ? cleanedGallery : [coverUrl];
 
     const created = await prisma.$transaction(async (tx) => {
       const vehicle = await tx.vehicle.create({
@@ -395,14 +413,21 @@ export class EliteCarsService {
         const prevCover = existingPhotos.find((p) => p.tag === 'cover')?.photoUrl ?? existingPhotos[0]?.photoUrl;
         const prevGallery = existingPhotos.filter((p) => p.tag !== 'cover').map((p) => p.photoUrl);
 
-        const nextCover = data.image !== undefined
-          ? String(data.image || '').trim() || DEFAULT_COVER_IMAGE
-          : prevCover || DEFAULT_COVER_IMAGE;
-        const nextGallery = Array.isArray(data.gallery) && data.gallery.length > 0
-          ? data.gallery.map((g: unknown) => String(g || '').trim()).filter(Boolean)
-          : prevGallery.length > 0
-          ? prevGallery
-          : [nextCover];
+        const nextCover =
+          data.image !== undefined && !isTemporaryOrInvalidImageRef(data.image)
+            ? String(data.image).trim()
+            : prevCover || DEFAULT_COVER_IMAGE;
+        const sanitizedGallery = Array.isArray(data.gallery)
+          ? data.gallery
+              .filter((g: unknown) => !isTemporaryOrInvalidImageRef(g))
+              .map((g: unknown) => String(g).trim())
+          : [];
+        const nextGallery =
+          sanitizedGallery.length > 0
+            ? sanitizedGallery
+            : prevGallery.length > 0
+            ? prevGallery
+            : [nextCover];
 
         await tx.vehiclePhoto.deleteMany({ where: { vehicleId: existing.id } });
         await tx.vehiclePhoto.create({
