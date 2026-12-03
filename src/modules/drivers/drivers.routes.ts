@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { driversController } from './drivers.controller';
+import { licenseRenewalService } from './license-renewal.service';
 import { requireRoles } from '../../middlewares/auth.middleware';
 
 export async function driversRoutes(app: FastifyInstance) {
@@ -93,5 +94,24 @@ export async function driversRoutes(app: FastifyInstance) {
     '/:id/status',
     { preHandler: [requireRoles(['ADMIN', 'DISPATCHER'])] },
     driversController.updateStatus.bind(driversController)
+  );
+
+  app.post(
+    '/documents/renew-license',
+    { preHandler: [requireRoles(['DRIVER'])] },
+    async (req, reply) => {
+      try {
+        const user = req.user as { id: string };
+        const { licenseFront, licenseBack, licenseExpiry } = (req.body as any) || {};
+        const data = await licenseRenewalService.submitRenewal(user.id, {
+          licenseFront,
+          licenseBack,
+          licenseExpiry,
+        });
+        return reply.send({ success: true, data });
+      } catch (error: any) {
+        return reply.status(error.statusCode || 400).send({ success: false, message: error.message });
+      }
+    }
   );
 }

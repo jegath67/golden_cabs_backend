@@ -874,6 +874,11 @@ export class AdminController {
         assignedVehicleId: finalVehicleId,
         assignedAt: new Date().toISOString(),
       });
+      socketService.emitRideAssignedToDriver(finalDriverId, {
+        rideId: updated.id,
+        bookingCode: updated.bookingCode,
+        status: updated.status,
+      });
 
       // 5. Send push notifications:
       // a) To the assigned Driver to alert them of the assigned trip
@@ -1256,7 +1261,14 @@ export class AdminController {
       const allCompletedRideIds = txs.flatMap((tx) =>
         (tx.wallet?.driver?.rides || []).map((r) => r.id)
       );
-      const rideLedgerMap = await getLedgerTxMapForRides(Array.from(new Set(allCompletedRideIds)));
+      const uniqueRideIds = Array.from(new Set(allCompletedRideIds));
+      const [rideLedgerMap, payoutSnapshots] = await Promise.all([
+        getLedgerTxMapForRides(uniqueRideIds),
+        uniqueRideIds.length > 0
+          ? prisma.tripFinancialSnapshot.findMany({ where: { rideId: { in: uniqueRideIds } } })
+          : Promise.resolve([]),
+      ]);
+      const payoutSnapshotByRide = new Map(payoutSnapshots.map((s) => [s.rideId, s]));
       const fmtPct = (v: number) => (v % 1 === 0 ? String(v) : v.toFixed(1));
 
       const payouts = txs.map((tx) => {
@@ -1363,6 +1375,17 @@ export class AdminController {
           utrNumber: tx.utrNumber || '',
           rejectionReason: tx.rejectionReason || '',
           paidAt: tx.paidAt ? tx.paidAt.toISOString() : null,
+          tripSnapshots: (driver?.rides || [])
+            .map((r) => payoutSnapshotByRide.get(r.id))
+            .filter((s): s is NonNullable<typeof s> => Boolean(s))
+            .map((s) => ({
+              rideId: s.rideId,
+              grossFarePaise: s.grossFarePaise,
+              driverSharePaise: s.driverSharePaise,
+              ownerSharePaise: s.ownerSharePaise,
+              platformGrossSharePaise: s.platformGrossSharePaise,
+              reconciliationStatus: s.reconciliationStatus,
+            })),
           createdAt: tx.createdAt.toISOString(),
         };
       });
@@ -1775,7 +1798,14 @@ export class AdminController {
       });
 
       const fallbackPercent = await platformSettingsService.getCommissionPercent();
-      const txByRide = await getLedgerTxMapForRides(rides.map((r) => r.id));
+      const rideIds = rides.map((r) => r.id);
+      const [txByRide, snapshots] = await Promise.all([
+        getLedgerTxMapForRides(rideIds),
+        rideIds.length > 0
+          ? prisma.tripFinancialSnapshot.findMany({ where: { rideId: { in: rideIds } } })
+          : Promise.resolve([]),
+      ]);
+      const snapshotByRide = new Map(snapshots.map((s) => [s.rideId, s]));
 
       const payments = rides.map((r) => {
         const meta = (r.stops as any) || {};
@@ -1828,6 +1858,23 @@ export class AdminController {
           pickupLocation: r.pickupAddress || r.pickupLocation || '',
           dropLocation: r.dropAddress || r.dropLocation || '',
           stops: meta.additionalStops || [],
+          financialSnapshot: (() => {
+            const snap = snapshotByRide.get(r.id);
+            if (!snap) return null;
+            return {
+              personaType: snap.personaType,
+              grossFarePaise: snap.grossFarePaise,
+              platformGrossSharePaise: snap.platformGrossSharePaise,
+              driverSharePaise: snap.driverSharePaise,
+              ownerSharePaise: snap.ownerSharePaise,
+              razorpayFeePaise: snap.razorpayFeePaise,
+              razorpayFeeGstPaise: snap.razorpayFeeGstPaise,
+              platformNetRevenuePaise: snap.platformNetRevenuePaise,
+              reconciliationStatus: snap.reconciliationStatus,
+              settlementId: snap.settlementId,
+              settledAt: snap.settledAt?.toISOString() ?? null,
+            };
+          })(),
         };
       });
 
@@ -2129,7 +2176,11 @@ export class AdminController {
           where: { status: 'SEARCHING' },
           select: { id: true, driverId: true, createdAt: true, stops: true },
         }),
-        prisma.driverProfile.count({ where: { approvalStatus: 'PENDING' } }),
+        prisma.driverProfile.count({
+          where: {
+            OR: [{ approvalStatus: 'PENDING' }, { licenseRenewalStatus: 'PENDING' }],
+          },
+        }),
         prisma.vehicle.count({ where: { status: 'PENDING' } }),
         prisma.vehicleRequest.count({ where: { status: 'PENDING' } }).catch(() => 0),
         prisma.walletTransaction.count({

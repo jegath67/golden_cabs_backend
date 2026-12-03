@@ -202,7 +202,13 @@ model DriverProfile {
   licenseNumber     String?
   licenseExpiry     String?
   licenseFront      String?
-  licenseBack       String?
+  licenseBack            String?
+  licenseRenewalStatus   ApprovalStatus?
+  pendingLicenseExpiry   String?
+  pendingLicenseFront    String?
+  pendingLicenseBack     String?
+  licenseRejectionReason String?
+  licenseSubmittedAt     DateTime?
   aadharNumber      String?
   aadharFront       String?
   aadharBack        String?
@@ -480,6 +486,8 @@ model WalletTransaction {
   bankHolderName    String?
   paidAt            DateTime?
   createdAt         DateTime       @default(now())
+
+  @@unique([walletId, referenceRideId, type])
 }
 
 model RefundRequest {
@@ -517,6 +525,11 @@ model PaymentTransaction {
   failureReason       String?
   gatewayEventIds     Json?
   refundedAmountPaise Int                  @default(0)
+  gatewayFeePaise     Int?
+  gatewayFeeGstPaise  Int?
+  settlementId        String?
+  settledAmountPaise  Int?
+  settledAt           DateTime?
   verifiedAt          DateTime?
   capturedAt          DateTime?
   failedAt            DateTime?
@@ -527,6 +540,48 @@ model PaymentTransaction {
 
   @@index([rideId, status])
   @@index([customerId, createdAt])
+}
+
+enum ReconciliationStatus {
+  PENDING_RECONCILIATION
+  RECONCILED
+}
+
+model PersonaRevenueSplit {
+  id              String        @id @default(uuid())
+  personaType     DriverPersona
+  appSharePct     Float
+  driverSharePct  Float
+  ownerSharePct   Float         @default(0)
+  effectiveFrom   DateTime      @default(now())
+  isActive        Boolean       @default(true)
+  createdBy       String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([personaType, isActive, effectiveFrom])
+}
+
+model TripFinancialSnapshot {
+  id                      String               @id @default(uuid())
+  rideId                  String               @unique
+  personaType             DriverPersona?
+  grossFarePaise          Int
+  rideGstPaise            Int                  @default(0)
+  platformGstPaise        Int                  @default(0)
+  platformGrossSharePaise Int
+  driverSharePaise        Int
+  ownerSharePaise         Int                  @default(0)
+  razorpayFeePaise        Int?
+  razorpayFeeGstPaise     Int?
+  platformNetRevenuePaise Int?
+  reconciliationStatus    ReconciliationStatus @default(PENDING_RECONCILIATION)
+  settlementId            String?
+  settledAt               DateTime?
+  createdAt               DateTime             @default(now())
+  updatedAt               DateTime             @updatedAt
+
+  @@index([reconciliationStatus, createdAt])
 }
 
 model GatewayWebhookEvent {

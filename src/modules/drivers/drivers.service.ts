@@ -732,7 +732,11 @@ export class DriversService {
 
     const list = await prisma.driverProfile.findMany({
       where: {
-        ...(normalizedApproval ? { approvalStatus: normalizedApproval } : {}),
+        ...(normalizedApproval === 'PENDING'
+          ? { OR: [{ approvalStatus: 'PENDING' }, { licenseRenewalStatus: 'PENDING' }] }
+          : normalizedApproval
+            ? { approvalStatus: normalizedApproval }
+            : {}),
         ...(filters?.shiftStatus ? { shiftStatus: filters.shiftStatus } : {}),
         ...(personaFilter ? { personaType: personaFilter } : {}),
       },

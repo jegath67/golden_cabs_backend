@@ -186,8 +186,17 @@ export class VehiclesService {
     return created;
   }
 
-  async updateVehicleStatus(id: string, status: 'PENDING' | 'VERIFIED' | 'REJECTED' | 'MAINTENANCE', rejectionReason?: string) {
+  async updateVehicleStatus(
+    id: string,
+    status: 'PENDING' | 'VERIFIED' | 'REJECTED' | 'MAINTENANCE',
+    rejectionReason?: string,
+    category?: 'BUDGET' | 'PREMIUM' | 'LUXURY',
+  ) {
     const isDeactivation = status === 'MAINTENANCE' || status === 'REJECTED';
+    const validCategory =
+      category === 'BUDGET' || category === 'PREMIUM' || category === 'LUXURY'
+        ? category
+        : undefined;
 
     const { updated, deactivatedDriverInfo } = await prisma.$transaction(async (tx) => {
       if (isDeactivation) {
@@ -198,6 +207,7 @@ export class VehiclesService {
         where: { id },
         data: {
           status,
+          ...(validCategory ? { category: validCategory } : {}),
           ...(isDeactivation ? { isOnline: false } : {}),
         },
         include: {

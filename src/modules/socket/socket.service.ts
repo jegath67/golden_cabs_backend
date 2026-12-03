@@ -106,8 +106,21 @@ export class SocketService {
     // ─────────────────────────────────────────────────────────────
     // 2. SOCKET CONNECTION & EVENT DISPATCHING
     // ─────────────────────────────────────────────────────────────
-    this.io.on('connection', (rawSocket) => {
+    this.io.on('connection', async (rawSocket) => {
       const socket = rawSocket as AuthenticatedSocket;
+      if (socket.data.user?.role === 'DRIVER') {
+        try {
+          const dp = await prisma.driverProfile.findUnique({
+            where: { userId: socket.data.user.id },
+            select: { id: true },
+          });
+          if (dp?.id) {
+            await socket.join(`driver_${dp.id}`);
+          }
+        } catch (err: any) {
+          console.warn(`[Socket.IO] Failed to join driver room: ${err.message}`);
+        }
+      }
       const user = socket.data.user;
 
       console.log(`[Socket.IO] Client connected: ${socket.id} (User: ${user.id}, Role: ${user.role})`);
@@ -387,6 +400,17 @@ export class SocketService {
   /**
    * Broadcasts ride status transitions (e.g. ACCEPTED, ARRIVED, ONGOING, COMPLETED, CANCELLED).
    */
+  emitRideAssignedToDriver(
+    driverId: string,
+    payload: { rideId: string; bookingCode?: string | null; status: string }
+  ) {
+    if (!this.io || !driverId) return;
+    this.io.to(`driver_${driverId}`).emit('ride_assigned', {
+      ...payload,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   broadcastRideStatus(rideId: string, status: TripStatus, data?: any) {
     if (!this.io) return;
 

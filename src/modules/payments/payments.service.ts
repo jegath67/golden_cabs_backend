@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { createRequire } from 'module';
 import { prisma } from '../../config/prisma';
 import { ridesService } from '../rides/rides.service';
+import { tripSnapshotService } from '../financial/trip-snapshot.service';
+import { extractRazorpayBaseFeeAndGst } from '../financial/financial-calculator';
 import {
   computeCommissionSplit,
   normalizeCommissionPercent,
@@ -1094,7 +1096,7 @@ export class PaymentsService {
           ? 'WALLET'
           : 'UPI';
 
-    return this.confirmVerifiedOnlinePayment({
+    const confirmed = await this.confirmVerifiedOnlinePayment({
       rideIdentifier: String(rideIdentifier),
       paymentMethod: mappedMethod,
       gateway: 'RAZORPAY',
@@ -1108,6 +1110,39 @@ export class PaymentsService {
       webhookPayload: body,
       verificationSource: 'WEBHOOK_CONFIRMED',
     });
+
+    const extractedFee = extractRazorpayBaseFeeAndGst(paymentEntity.fee, paymentEntity.tax);
+    if (extractedFee) {
+      const { baseFeePaise, feeGstPaise } = extractedFee;
+      const settlementId = paymentEntity.settlement_id ? String(paymentEntity.settlement_id) : null;
+
+      await prisma.$transaction(async (tx) => {
+        if (confirmed?.paymentTransactionId) {
+          await tx.paymentTransaction.update({
+            where: { id: confirmed.paymentTransactionId },
+            data: {
+              gatewayFeePaise: baseFeePaise,
+              gatewayFeeGstPaise: feeGstPaise,
+              ...(settlementId ? { settlementId } : {}),
+            },
+          });
+        }
+
+        if (confirmed?.rideId) {
+          await tripSnapshotService.reconcileGatewayFee(
+            {
+              rideId: confirmed.rideId,
+              razorpayFeePaise: baseFeePaise,
+              razorpayFeeGstPaise: feeGstPaise,
+              settlementId,
+            },
+            tx
+          );
+        }
+      });
+    }
+
+    return confirmed;
   }
 
   /**

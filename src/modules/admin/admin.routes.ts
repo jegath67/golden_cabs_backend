@@ -1,5 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { adminController } from './admin.controller';
+import { personaSplitController } from '../financial/persona-split.controller';
+import { licenseRenewalService } from '../drivers/license-renewal.service';
 import { requireRoles } from '../../middlewares/auth.middleware';
 
 export async function adminRoutes(app: FastifyInstance) {
@@ -35,6 +37,26 @@ export async function adminRoutes(app: FastifyInstance) {
   // Platform Commission Settings Endpoints
   app.get('/settings/commission', adminGuard, adminController.getCommissionSettings.bind(adminController));
   app.patch('/settings/commission', superAdminGuard, adminController.updateCommissionSettings.bind(adminController));
+
+  // Persona Revenue Split Configuration Endpoints
+  app.get('/persona-splits', adminGuard, personaSplitController.list.bind(personaSplitController));
+  app.post('/persona-splits', superAdminGuard, personaSplitController.create.bind(personaSplitController));
+  app.patch('/persona-splits/:id/status', superAdminGuard, personaSplitController.setActiveStatus.bind(personaSplitController));
+
+  // Driver License Renewal Review Endpoint
+  app.patch('/drivers/:id/license-renewal', superAdminGuard, async (req, reply) => {
+    try {
+      const { id } = req.params as { id: string };
+      const { action, rejectionReason } = (req.body as any) || {};
+      if (action !== 'APPROVE' && action !== 'REJECT') {
+        return reply.status(400).send({ success: false, message: 'action must be APPROVE or REJECT' });
+      }
+      const data = await licenseRenewalService.reviewRenewal(id, { action, rejectionReason });
+      return reply.send({ success: true, data });
+    } catch (error: any) {
+      return reply.status(error.statusCode || 400).send({ success: false, message: error.message });
+    }
+  });
 
   // Payment Overview & Transactions Endpoints
   app.get('/payments', adminGuard, adminController.getPayments.bind(adminController));

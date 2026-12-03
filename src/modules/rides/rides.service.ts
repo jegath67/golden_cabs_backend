@@ -16,6 +16,10 @@ import {
   getLedgerTxMapForRides,
   resolveDriverRideBreakdown,
 } from '../pricing-slabs/pricing-slabs.service';
+import { lockWalletsInOrder } from '../financial/wallet-lock.helper';
+import { tripSnapshotService } from '../financial/trip-snapshot.service';
+import { personaSplitService } from '../financial/persona-split.service';
+import { calculateTripSplitPaise } from '../financial/financial-calculator';
 
 /**
  * Permitted window (in minutes) before scheduled pickup time within which a driver can initiate trip start.
@@ -1623,7 +1627,12 @@ export class RidesService {
       return { settled: false, driverNetEarnings, companyCommission };
     }
 
-    // Ensure wallet row exists, then acquire exclusive row lock on Wallet
+    // Lock Ride row first to serialize concurrent completion / webhook settlement
+    await tx.$queryRaw`
+      SELECT "id" FROM "Ride" WHERE "id" = ${rideId} FOR UPDATE
+    `;
+
+    // Ensure wallet row exists, then acquire exclusive row lock in deterministic order
     let wallet = await tx.wallet.findUnique({ where: { driverId } });
     if (!wallet) {
       wallet = await tx.wallet.create({
@@ -1635,72 +1644,180 @@ export class RidesService {
         },
       });
     }
-    const lockedWallets = await tx.$queryRaw<any[]>`
-      SELECT * FROM "Wallet" WHERE "id" = ${wallet.id} FOR UPDATE
-    `;
-    const liveWallet = lockedWallets[0] || wallet;
+    const lockedWallets = await lockWalletsInOrder(tx, [wallet.id]);
+    const liveWallet = lockedWallets.get(wallet.id) || wallet;
 
-    // Strict idempotency: never create duplicate settlement entry for a ride
+    // Strict idempotency: never create duplicate settlement entry or snapshot for a ride
     const existingSettlement = await tx.walletTransaction.findFirst({
       where: {
         referenceRideId: rideId,
         type: { in: ['COMMISSION', 'EARNING'] },
       },
     });
-    if (existingSettlement) {
+    const existingSnapshot = await tx.tripFinancialSnapshot.findUnique({
+      where: { rideId },
+    });
+    if (existingSettlement || existingSnapshot) {
       return { settled: false, driverNetEarnings, companyCommission };
+    }
+
+    const driverRecord = await tx.driverProfile.findUnique({
+      where: { id: driverId },
+      select: { personaType: true },
+    });
+    const rideRecord = await tx.ride.findUnique({
+      where: { id: rideId },
+      select: { completedAt: true, vehicle: { select: { ownerId: true } } },
+    });
+    const personaType = driverRecord?.personaType ?? null;
+    const ownerId = rideRecord?.vehicle?.ownerId ?? null;
+    const grossFarePaise = Math.max(0, Math.round(customerPayable * 100));
+
+    const effectiveSplit = personaType
+      ? await personaSplitService.getEffectiveSplit(
+          personaType,
+          rideRecord?.completedAt ?? new Date()
+        )
+      : null;
+
+    const appSharePct = effectiveSplit
+      ? effectiveSplit.appSharePct
+      : Math.min(100, Math.max(0, appliedCommissionPercent));
+    const driverSharePct = effectiveSplit
+      ? effectiveSplit.driverSharePct
+      : 100 - appSharePct;
+    const ownerSharePct = effectiveSplit ? effectiveSplit.ownerSharePct : 0;
+
+    const splitCalc = calculateTripSplitPaise({
+      grossFarePaise,
+      appSharePct,
+      driverSharePct,
+      ownerSharePct,
+    });
+
+    if (splitCalc.ownerSharePaise > 0 && !ownerId) {
+      throw new Error(
+        `Cannot settle ride ${bookingCode}: ownerSharePaise (${splitCalc.ownerSharePaise}) > 0 but vehicle.ownerId is missing`
+      );
+    }
+
+    await tripSnapshotService.createSnapshot(
+      {
+        rideId,
+        personaType,
+        grossFarePaise,
+        appSharePct,
+        driverSharePct,
+        ownerSharePct,
+      },
+      tx
+    );
+
+    const effectiveCommissionInr = effectiveSplit
+      ? Math.round(splitCalc.platformGrossSharePaise) / 100
+      : companyCommission;
+    const isSameDriverAndOwner = ownerId !== null && ownerId === driverId;
+    const effectiveDriverInr = effectiveSplit
+      ? Math.round(
+          splitCalc.driverSharePaise +
+            (isSameDriverAndOwner ? splitCalc.ownerSharePaise : 0)
+        ) / 100
+      : driverNetEarnings;
+    const effectiveOwnerInr =
+      effectiveSplit && !isSameDriverAndOwner && splitCalc.ownerSharePaise > 0
+        ? Math.round(splitCalc.ownerSharePaise) / 100
+        : 0;
+
+    // Credit separate vehicle owner wallet when owner != driver
+    if (effectiveOwnerInr > 0 && ownerId && !isSameDriverAndOwner) {
+      let ownerWallet = await tx.wallet.findUnique({ where: { driverId: ownerId } });
+      if (!ownerWallet) {
+        ownerWallet = await tx.wallet.create({
+          data: {
+            driverId: ownerId,
+            balance: 0.0,
+            lifetimeEarnings: 0.0,
+            pendingWithdrawals: 0.0,
+          },
+        });
+      }
+      const lockedOwnerMap = await lockWalletsInOrder(tx, [liveWallet.id, ownerWallet.id]);
+      const liveOwnerWallet = lockedOwnerMap.get(ownerWallet.id) || ownerWallet;
+      const ownerPrevBal = Math.round(Number(liveOwnerWallet.balance) * 100) / 100;
+      const ownerNewBal = Math.round((ownerPrevBal + effectiveOwnerInr) * 100) / 100;
+
+      await tx.wallet.update({
+        where: { id: liveOwnerWallet.id },
+        data: {
+          balance: ownerNewBal,
+          lifetimeEarnings:
+            Math.round((Number(liveOwnerWallet.lifetimeEarnings) + effectiveOwnerInr) * 100) / 100,
+        },
+      });
+      await tx.walletTransaction.create({
+        data: {
+          walletId: liveOwnerWallet.id,
+          amount: effectiveOwnerInr,
+          type: 'EARNING',
+          status: 'COMPLETED',
+          previousBalance: ownerPrevBal,
+          newBalance: ownerNewBal,
+          description: `Vehicle owner share for trip ${bookingCode} (₹${effectiveOwnerInr})`,
+          referenceRideId: rideId,
+        },
+      });
     }
 
     const currentBalance = Math.round(Number(liveWallet.balance) * 100) / 100;
 
     if (isCash) {
-      const newBalance = Math.round((currentBalance - companyCommission) * 100) / 100;
+      const newBalance = Math.round((currentBalance - effectiveCommissionInr) * 100) / 100;
       await tx.wallet.update({
         where: { id: liveWallet.id },
         data: {
           balance: newBalance,
-          lifetimeEarnings: Math.round((Number(liveWallet.lifetimeEarnings) + driverNetEarnings) * 100) / 100,
+          lifetimeEarnings: Math.round((Number(liveWallet.lifetimeEarnings) + effectiveDriverInr) * 100) / 100,
         },
       });
 
       await tx.walletTransaction.create({
         data: {
           walletId: liveWallet.id,
-          amount: companyCommission,
+          amount: effectiveCommissionInr,
           type: 'COMMISSION',
           status: 'COMPLETED',
           previousBalance: currentBalance,
           newBalance,
-          description: `Company commission due for cash trip ${bookingCode} (Collected: ₹${customerPayable}, Commission: ₹${companyCommission} @ ${appliedCommissionPercent}%)`,
+          description: `Company commission due for cash trip ${bookingCode} (Collected: ₹${customerPayable}, Commission: ₹${effectiveCommissionInr} @ ${appSharePct}%)`,
           referenceRideId: rideId,
         },
       });
-      return { settled: true, type: 'COMMISSION', driverNetEarnings, companyCommission };
+      return { settled: true, type: 'COMMISSION', driverNetEarnings: effectiveDriverInr, companyCommission: effectiveCommissionInr };
     }
 
     // Confirmed ONLINE / UPI payment
-    const newBalance = Math.round((currentBalance + driverNetEarnings) * 100) / 100;
+    const newBalance = Math.round((currentBalance + effectiveDriverInr) * 100) / 100;
     await tx.wallet.update({
       where: { id: liveWallet.id },
       data: {
         balance: newBalance,
-        lifetimeEarnings: Math.round((Number(liveWallet.lifetimeEarnings) + driverNetEarnings) * 100) / 100,
+        lifetimeEarnings: Math.round((Number(liveWallet.lifetimeEarnings) + effectiveDriverInr) * 100) / 100,
       },
     });
 
     await tx.walletTransaction.create({
       data: {
         walletId: liveWallet.id,
-        amount: driverNetEarnings,
+        amount: effectiveDriverInr,
         type: 'EARNING',
         status: 'COMPLETED',
         previousBalance: currentBalance,
         newBalance,
-        description: `Earnings for trip ${bookingCode} (Online: ₹${customerPayable}, Commission: ₹${companyCommission} @ ${appliedCommissionPercent}%)`,
+        description: `Earnings for trip ${bookingCode} (Online: ₹${customerPayable}, Commission: ₹${effectiveCommissionInr} @ ${appSharePct}%)`,
         referenceRideId: rideId,
       },
     });
-    return { settled: true, type: 'EARNING', driverNetEarnings, companyCommission };
+    return { settled: true, type: 'EARNING', driverNetEarnings: effectiveDriverInr, companyCommission: effectiveCommissionInr };
   }
 
   async getRideById(rideId: string) {

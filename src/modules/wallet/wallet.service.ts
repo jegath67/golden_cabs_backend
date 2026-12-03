@@ -1,4 +1,5 @@
 import { prisma } from '../../config/prisma';
+import { projectPartnerTripBreakdown } from '../financial/partner-earnings-projection';
 import { platformSettingsService } from '../settings/platform-settings.service';
 import {
   resolveRideCommissionFromRecord,
@@ -203,6 +204,41 @@ export class WalletService {
         bankHolderName: wallet.bankHolderName,
       },
       recentTransactions: wallet.transactions || [],
+      tripFinancialBreakdown: await (async () => {
+        const partnerRides = await prisma.ride.findMany({
+          where: {
+            status: 'COMPLETED',
+            OR: [{ driverId: driver.id }, { vehicle: { ownerId: driver.id } }],
+          },
+          select: {
+            id: true,
+            bookingCode: true,
+            driverId: true,
+            vehicle: { select: { ownerId: true } },
+          },
+          orderBy: { completedAt: 'desc' },
+          take: 50,
+        });
+        const partnerRideIds = partnerRides.map((r) => r.id);
+        const partnerSnapshots =
+          partnerRideIds.length > 0
+            ? await prisma.tripFinancialSnapshot.findMany({
+                where: { rideId: { in: partnerRideIds } },
+                select: {
+                  rideId: true,
+                  grossFarePaise: true,
+                  driverSharePaise: true,
+                  ownerSharePaise: true,
+                  reconciliationStatus: true,
+                },
+              })
+            : [];
+        return projectPartnerTripBreakdown({
+          partnerProfileId: driver.id,
+          rides: partnerRides,
+          snapshots: partnerSnapshots,
+        });
+      })(),
     };
   }
 
